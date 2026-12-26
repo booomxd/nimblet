@@ -81,8 +81,19 @@ pub fn install(ctx: &egui::Context, gl: Option<&Arc<glow::Context>>) {
 }
 
 /// A surface to paint before what goes on it.
+/// Turns the glass on or off. Off, every surface is a plain sheet.
+pub fn show(ctx: &egui::Context, on: bool) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique(OFF), !on));
+}
+
+const OFF: &str = "no glass";
+
 pub fn surface(ctx: &egui::Context, rect: Rect, radius: f32) -> Shape {
-    let Some(glass) = ctx.data(|d| d.get_temp::<Arc<Glass>>(egui::Id::NULL)) else {
+    let glass = ctx.data(|d| {
+        let off = d.get_temp(egui::Id::unique(OFF)).unwrap_or(false);
+        d.get_temp::<Arc<Glass>>(egui::Id::NULL).filter(|_| !off)
+    });
+    let Some(glass) = glass else {
         let edge = Stroke::new(1.0, EDGE);
         return egui::epaint::RectShape::new(rect, radius, PANE, edge, StrokeKind::Inside).into();
     };

@@ -23,26 +23,29 @@ Early, but it covers everyday use:
 - several conversations at once, with a list of the open ones and the saved ones, grouped by folder
 - pin, rename, group, archive and search conversations: use the ⋯ button on a row, or right-click it
 - saved conversations open straight away, because Claude Code only starts when you begin to type
-- conversations left alone for 10 minutes stop Claude Code to free its memory, and pick up where they were on the next message
+- conversations left alone for 10 minutes (you can change that) stop Claude Code to free its memory, and pick up where they were on the next message
 - formatted replies that appear as they are written, with a copy button on code blocks
 - tool calls you can open to see the input and output
-- **Allow** and **Deny** for anything that needs permission, showing the command, edit or plan
+- **Allow** and **Deny** for anything that needs permission, showing the command, edit or plan, and **Always allow** with the exact rule it adds
 - menus for the model, its effort and the permission mode, using what your Claude Code offers
 - **Changes**, a view of what differs from the last git commit
 - `/` for commands and skills, and Ctrl+V for pictures
 - Claude's multiple-choice questions
 - a menu with context and plan usage, and when the limits reset
 - a frosted glass look, drawn by the app itself, with next to no animation
+- settings for the glass, text size, message width, Enter key, permission mode, resting chats and taskbar flashing
+- a mode that skips permission prompts, for those who turn it on in the settings
+- a notice when a newer version is out
 - restart after a crash or an expired login, keeping the conversation
 - Claude Code and its MCP servers end when the window closes or crashes
 
-Not there yet: "always allow", the mode that skips all permission prompts, searching inside conversations, dropping files in, updating itself.
+Not there yet: searching inside conversations, dropping files in, updating itself.
 
 Saved conversations are the ones Claude Code keeps in `~/.claude/projects`, including those from the terminal and the desktop app. This app only reads them. Do not carry on with one in two windows at once.
 
 ## Memory
 
-Private memory on one Windows 11 PC with an NVIDIA GPU, from a few readings. The glass is about 20 MB of it, and the window can use more for its first seconds:
+Private memory on one Windows 11 PC with an NVIDIA GPU, from a few readings. The glass is about 20 MB of it and can be turned off, and the window can use more for its first seconds:
 
 | | Memory |
 |---|---|
@@ -61,7 +64,7 @@ cd nimblet
 cargo run --release -- "C:\path\to\your\project"
 ```
 
-Without a folder it opens the last one you used, or lets you choose. This is real Claude Code: whatever you allow happens in that folder, and it uses your Claude account. A conversation always opens in the mode that asks for permission, but your own Claude Code allow rules still apply.
+Without a folder it opens the last one you used, or lets you choose. This is real Claude Code: whatever you allow happens in that folder, and it uses your Claude account. A conversation opens in the mode that asks for permission unless you choose another in the settings, and your own Claude Code allow rules still apply.
 
 ## Tests
 
@@ -86,6 +89,9 @@ The second command also runs tests against the real CLI. They need a login, use 
 | `src/tool.rs` | Describes a tool call in words and lines |
 | `src/organize.rs` | Remembers names, pins, groups and the archive, in the app's own file |
 | `src/recent.rs` | Remembers recent folders |
+| `src/settings.rs` | Remembers the settings |
+| `src/store.rs` | Reads and writes the app's own files |
+| `src/updates.rs` | Asks GitHub for the newest version |
 | `src/view.rs`, `src/style.rs` | Draw the window |
 | `src/main.rs` | Connects them |
 | `installer/`, `.github/workflows/release.yml` | Build, test and publish a release when a version tag is pushed |

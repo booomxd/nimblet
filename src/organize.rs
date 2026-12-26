@@ -2,11 +2,11 @@
 //!
 //! Kept in `%APPDATA%\nimblet\chats.json`. Claude Code's own files are never changed.
 
-use crate::recent;
+use crate::store;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use std::io;
 use std::path::{Path, PathBuf};
-use std::{fs, io};
 
 /// What the user has said about one conversation.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -51,7 +51,7 @@ pub const ARCHIVE: &str = "archive";
 
 impl Shelf {
     pub fn load() -> Self {
-        Self::at(recent::home().map(|f| f.join("chats.json")))
+        Self::at(store::home().map(|f| f.join("chats.json")))
     }
 
     fn at(file: Option<PathBuf>) -> Self {
@@ -123,11 +123,9 @@ impl Shelf {
         let Some(file) = &self.file else {
             return Ok(());
         };
-        let bytes = match fs::read(file) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-            bytes => bytes?,
+        let Some(all) = store::load(file)? else {
+            return Ok(());
         };
-        let all: Value = serde_json::from_slice(&bytes)?;
         let (Some(chats), Some(toggled)) = (all["chats"].as_object(), all["toggled"].as_array())
         else {
             return Err(io::ErrorKind::InvalidData.into());
@@ -156,17 +154,14 @@ impl Shelf {
         };
         let chats: Map<String, Value> = self.notes.iter().map(chat).collect();
         let all = json!({"chats": chats, "toggled": self.toggled});
-        fs::create_dir_all(file.parent().unwrap_or(Path::new(".")))?;
-        // Written next to it first, so that a crash cannot leave half a file.
-        let new = file.with_extension(format!("{}.tmp", std::process::id()));
-        fs::write(&new, format!("{all:#}"))?;
-        fs::rename(&new, file)
+        store::save(file, &all)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     fn note(group: &str) -> Note {
         Note {

@@ -3,6 +3,7 @@
 use crate::chat::{Chat, Item};
 use crate::cli::{self, Cli, Event};
 use crate::image::Picture;
+use crate::settings::BYPASS;
 use crate::{Shared, background, changes, history};
 use eframe::egui;
 use fastframe_ui::QuestionnaireState;
@@ -10,9 +11,6 @@ use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
-
-/// How long an unused CLI may keep its memory. The next message starts it again.
-pub const IDLE: Duration = Duration::from_secs(10 * 60);
 
 pub struct Session {
     pub id: u64,
@@ -40,6 +38,8 @@ pub struct Session {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub touched: Instant,
+    /// Whether the running CLI was started so that it can switch to [`BYPASS`].
+    pub can_bypass: bool,
     pub loading: Option<Receiver<Chat>>,
     /// The saved conversation this was opened from.
     pub opened: Option<String>,
@@ -76,6 +76,7 @@ impl Session {
             model: None,
             effort: None,
             touched: Instant::now(),
+            can_bypass: false,
             loading: None,
             opened: None,
         }
@@ -124,13 +125,14 @@ impl Session {
     }
 
     /// Time left before the CLI may be stopped, or `None` while it has to stay.
-    pub fn idle_in(&self) -> Option<Duration> {
+    pub fn idle_in(&self, rest: Option<Duration>) -> Option<Duration> {
         let working =
             self.chat.busy.is_some() || !self.chat.pending.is_empty() || self.chat.background > 0;
-        (self.cli.is_some() && !working).then(|| IDLE.saturating_sub(self.touched.elapsed()))
+        let rest = rest.filter(|_| self.cli.is_some() && !working)?;
+        Some(rest.saturating_sub(self.touched.elapsed()))
     }
 
-    pub fn start(&mut self, ctx: &egui::Context) {
+    pub fn start(&mut self, shared: &Shared) {
         // The old process has to be gone before a new one uses the same conversation.
         self.cli = None;
         self.form = None;
@@ -142,7 +144,14 @@ impl Session {
                 .stopped("Claude Code was not found. Install it, then restart.\nHow to: https://github.com/booomxd/nimblet/blob/main/docs/setup.md");
             return;
         };
+        self.can_bypass = shared.settings.bypass;
         let mut args: Vec<&str> = Vec::new();
+        if self.can_bypass {
+            // This only makes the mode available.
+            args.push("--allow-dangerously-skip-permissions");
+        } else if self.chat.mode() == BYPASS {
+            self.chat.start_in("default");
+        }
         if let Some(model) = &self.model {
             args.extend(["--model", model]);
         }
@@ -152,26 +161,43 @@ impl Session {
         if let Some(id) = &self.chat.session {
             args.extend(["--resume", id]);
         }
-        let wake = ctx.clone();
-        match Cli::spawn(&exe, folder, self.chat.mode(), &args, move || {
-            wake.request_repaint()
-        }) {
-            Ok(cli) => self.cli = Some(cli),
+        let wake = shared.ctx.clone();
+        let bypass = self.chat.mode() == BYPASS;
+        let mode = if bypass { "default" } else { self.chat.mode() };
+        match Cli::spawn(&exe, folder, mode, &args, move || wake.request_repaint()) {
+            Ok(cli) => {
+                self.cli = Some(cli);
+                if bypass {
+                    self.tell(|c| c.set_mode(BYPASS));
+                }
+            }
             Err(e) => self.chat.stopped(&e.to_string()),
         }
     }
 
+    /// Goes back to asking if this chat is in [`BYPASS`].
+    pub fn leave_bypass(&mut self) {
+        if self.chat.mode() != BYPASS {
+            return;
+        }
+        match self.cli {
+            // What is on screen changes once Claude Code confirms it.
+            Some(_) => self.tell(|c| c.set_mode("default")),
+            None => self.chat.start_in("default"),
+        }
+    }
+
     /// Starts the CLI if it is resting. A CLI that failed waits for the Restart button.
-    pub fn wake(&mut self, ctx: &egui::Context) {
+    pub fn wake(&mut self, shared: &Shared) {
         let failed = matches!(self.chat.items.last(), Some(Item::Stopped(_) | Item::Login));
         if self.cli.is_none() && self.loading.is_none() && !failed {
-            self.start(ctx);
+            self.start(shared);
         }
     }
 
     /// Starts the CLI again and carries on with the same conversation when it can.
-    pub fn restart(&mut self, ctx: &egui::Context) {
-        self.start(ctx);
+    pub fn restart(&mut self, shared: &Shared) {
+        self.start(shared);
         self.focus = true;
         if self.cli.is_some() {
             let note = if self.chat.session.is_some() {
@@ -211,6 +237,7 @@ impl Session {
         if let Some(chat) = self.loading.as_ref().and_then(|rx| rx.try_recv().ok()) {
             self.loading = None;
             self.chat = chat;
+            self.chat.start_in(&shared.settings.mode);
         }
         while let Some(event) = self.cli.as_ref().and_then(|c| c.events.try_recv().ok()) {
             self.touched = Instant::now();

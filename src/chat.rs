@@ -39,6 +39,10 @@ pub struct Permission {
     pub id: String,
     pub tool: String,
     pub input: Value,
+    /// What the CLI would add to its rules so that it need not ask this again.
+    rules: Vec<Value>,
+    /// Whether it offers to stop asking about edits.
+    pub edits: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -50,6 +54,28 @@ pub struct Question {
 }
 
 impl Permission {
+    /// The rules "Always allow" adds and where they count, in words.
+    pub fn always(&self) -> Option<String> {
+        let words = |update: &Value| {
+            let name = |rule: &Value| {
+                let tool = string(&rule["toolName"]);
+                match rule["ruleContent"].as_str() {
+                    Some(content) => format!("{tool}({content})"),
+                    None => format!("{tool}, whatever it is asked to do"),
+                }
+            };
+            let rules = update["rules"].as_array().into_iter().flatten();
+            let place = match update["destination"].as_str() {
+                Some("localSettings" | "projectSettings") => "in this folder",
+                Some("session") => "in this chat",
+                _ => "in every folder",
+            };
+            format!("{} {place}", rules.map(name).collect::<Vec<_>>().join(", "))
+        };
+        let words: Vec<_> = self.rules.iter().map(words).collect();
+        (!words.is_empty()).then(|| words.join("; "))
+    }
+
     /// The questions, when this is Claude asking the user something.
     pub fn questions(&self) -> Option<Vec<Question>> {
         if self.tool != "AskUserQuestion" {
@@ -112,6 +138,11 @@ impl Chat {
         (self.context_size > 0).then_some(self.context_used as f64 / self.context_size as f64)
     }
 
+    /// Sets the mode the CLI is to be started in.
+    pub fn start_in(&mut self, mode: &str) {
+        self.mode = mode.to_owned();
+    }
+
     pub fn mode(&self) -> &str {
         if self.mode.is_empty() {
             "default"
@@ -138,6 +169,14 @@ impl Chat {
                 json!({"behavior": "deny", "message": "The user denied this request."})
             },
         ))
+    }
+
+    /// Allows the oldest request, and what its rules cover from now on.
+    pub fn always_allow(&mut self) -> Option<Value> {
+        let p = self.pending.pop_front()?;
+        let answer =
+            json!({"behavior": "allow", "updatedInput": p.input, "updatedPermissions": p.rules});
+        Some(respond(&p.id, answer))
     }
 
     /// Answers the oldest request, which must be a question, with question text to answer.
@@ -314,10 +353,25 @@ impl Chat {
     fn request(&mut self, m: &Value) -> Option<Value> {
         let (id, request) = (string(&m["request_id"]), &m["request"]);
         if request["subtype"] == "can_use_tool" && request["tool_name"].is_string() {
+            // It also suggests switching the mode or adding folders. Those would allow more than
+            // the button says, so only rules are kept.
+            let offers = request["permission_suggestions"].as_array();
+            let offers = offers.map(Vec::as_slice).unwrap_or_default();
+            let rule = |o: &&Value| {
+                let rules = o["rules"].as_array();
+                o["type"] == "addRules"
+                    && o["behavior"] == "allow"
+                    && rules.is_some_and(|r| !r.is_empty())
+            };
+            let tool = string(&request["tool_name"]);
+            let edits = ["Write", "Edit", "NotebookEdit"].contains(&tool.as_str())
+                && offers.iter().any(|o| o["mode"] == "acceptEdits");
             self.pending.push_back(Permission {
                 id,
-                tool: string(&request["tool_name"]),
+                tool,
                 input: request["input"].clone(),
+                rules: offers.iter().filter(rule).cloned().collect(),
+                edits,
             });
             return None;
         }
@@ -409,6 +463,34 @@ mod tests {
         assert_eq!(c.items, [Item::Assistant("Hello".into())]);
         c.apply(&json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "Hello!"}]}}));
         assert_eq!(c.items, [Item::Assistant("Hello!".into())]);
+    }
+
+    #[test]
+    fn always_allow_adds_only_the_rules_it_names() {
+        let mut c = Chat::default();
+        let rule = json!({"type": "addRules", "behavior": "allow", "destination": "localSettings",
+            "rules": [{"toolName": "Bash", "ruleContent": "mkdir a *"}]});
+        let mut m = ask("1");
+        m["request"]["tool_name"] = "Bash".into();
+        m["request"]["permission_suggestions"] = json!([
+            rule,
+            {"type": "addRules", "behavior": "deny", "destination": "session", "rules": [{"toolName": "Read"}]},
+            {"type": "addDirectories", "directories": ["C:\\"], "destination": "session"},
+            {"type": "setMode", "mode": "bypassPermissions", "destination": "session"},
+            {"type": "setMode", "mode": "acceptEdits", "destination": "session"},
+        ]);
+        c.apply(&m);
+        assert!(!c.pending[0].edits, "a command is not an edit");
+        let words = c.pending[0].always();
+        assert_eq!(words.as_deref(), Some("Bash(mkdir a *) in this folder"));
+        let answer = c.always_allow().unwrap();
+        assert_eq!(
+            answer["response"]["response"]["updatedPermissions"],
+            json!([rule])
+        );
+
+        c.apply(&ask("2"));
+        assert!(c.pending[0].always().is_none() && !c.pending[0].edits);
     }
 
     #[test]

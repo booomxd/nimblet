@@ -360,6 +360,53 @@ mod live {
 
     #[test]
     #[ignore]
+    fn always_allow_asks_only_once_and_keeps_the_mode() {
+        let dir = folder("always");
+        // The rules are kept in the folder's own settings.
+        let args = ISOLATED
+            .iter()
+            .map(|a| if a.is_empty() { "local" } else { a });
+        let args: Vec<_> = args.collect();
+        let mut cli = Cli::spawn(&find_claude().unwrap(), &dir, "default", &args, || {}).unwrap();
+        let mut chat = Chat::default();
+        let text = "Use the Bash tool to run exactly this, once: python -c \"print(6*7)\"";
+        for asked in [1, 0] {
+            chat.user(text, 0);
+            cli.prompt(text, &[]).unwrap();
+            pump(&mut cli, &mut chat, "a request or the end", |c| {
+                !c.pending.is_empty() || c.busy.is_none()
+            });
+            assert_eq!(chat.pending.len(), asked, "{:?}", chat.items);
+            if asked == 1 {
+                assert!(chat.pending[0].always().unwrap().contains("python"));
+                cli.send(&chat.always_allow().unwrap()).unwrap();
+                pump(&mut cli, &mut chat, "the turn to end", |c| c.busy.is_none());
+            }
+        }
+        assert_eq!(chat.mode(), "default");
+    }
+
+    /// Sends no message, so nothing is ever run in that mode.
+    #[test]
+    #[ignore]
+    fn bypassing_is_only_accepted_if_it_was_allowed_at_the_start() {
+        use crate::settings::BYPASS;
+        for allowed in [false, true] {
+            let mut args = ISOLATED.to_vec();
+            args.extend(allowed.then_some("--allow-dangerously-skip-permissions"));
+            let exe = find_claude().unwrap();
+            let mut cli = Cli::spawn(&exe, &folder("bypass"), "default", &args, || {}).unwrap();
+            let mut chat = Chat::default();
+            cli.set_mode(BYPASS).unwrap();
+            pump(&mut cli, &mut chat, "an answer", |c| {
+                c.mode() == BYPASS || !c.items.is_empty()
+            });
+            assert_eq!(chat.mode() == BYPASS, allowed, "{:?}", chat.items);
+        }
+    }
+
+    #[test]
+    #[ignore]
     fn stop_ends_the_turn_and_the_session_survives() {
         let mut cli = Cli::spawn(
             &find_claude().unwrap(),

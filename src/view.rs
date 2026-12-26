@@ -8,11 +8,12 @@ use crate::history::{self, Past};
 use crate::image::Picture;
 use crate::organize::{ARCHIVE, Note};
 use crate::session::{Command, Session};
+use crate::settings::{BYPASS, Settings};
 use crate::style::{
     self, ACCENT, ACCENT_TEXT, BUBBLE, CODE, EDGE, FIELD, GREEN, MUTED, PAGE, RED, SIDE, TEXT,
 };
 use crate::tool::{self, Line, Mark};
-use crate::{App, Changes, Shared};
+use crate::{App, Changes, Shared, updates};
 use eframe::egui::{
     self, Align, Color32, CursorIcon, Frame, Key, Label, Layout, Margin, RichText, ScrollArea,
     Sense, Stroke, TextStyle, TextWrapMode, Ui, UiBuilder, Vec2, vec2,
@@ -20,7 +21,8 @@ use eframe::egui::{
 use fastframe_ui::{
     Button, DropdownButton, Icon, Input, Menu, MenuItem, MenuItemConfiguration, MenuStyle, MenuUi,
     Progress, Questionnaire, QuestionnaireChoice, QuestionnaireInput, QuestionnaireItem,
-    QuestionnaireState, Submenu, TextView, Textarea, input_styles, menu_styles, motion,
+    QuestionnaireState, SettingItem, Submenu, TextView, Textarea, Toggle, input_styles,
+    menu_styles, motion,
 };
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
@@ -29,6 +31,8 @@ use std::time::{Instant, SystemTime};
 
 /// Widest the conversation gets, so lines stay readable.
 const COLUMN: f32 = 760.0;
+/// The same, for those who want it wide.
+const WIDE: f32 = 1040.0;
 const GAP: f32 = 14.0;
 /// Messages end this far above the window's edge, behind the message box.
 const TAIL: f32 = 30.0;
@@ -37,6 +41,10 @@ const LOGIN: &str = "claude auth login";
 
 enum Answer {
     Permission(bool),
+    /// Allow, and add the rules that were offered.
+    Always,
+    /// Allow, and stop asking about edits in this chat.
+    Edits,
     Questions(Map<String, Value>),
 }
 
@@ -76,12 +84,17 @@ const MODES: [(&str, &str, &str); 4] = [
     ("plan", "Plan", "looks and plans, changes nothing"),
     ("auto", "Auto", "Claude decides what is safe"),
 ];
+/// Only offered if the settings allow it.
+const NEVER_ASK: (&str, &str, &str) = (BYPASS, "Bypass permissions", "never asks, runs everything");
 
 impl App {
     /// Whether Escape was pressed to stop the reply. In a menu or a field of the list, it only
     /// leaves that.
     pub fn stops(&self, ctx: &egui::Context) -> bool {
-        let elsewhere = self.naming.is_some() || self.searching || egui::Popup::is_any_open(ctx);
+        let elsewhere = self.naming.is_some()
+            || self.searching
+            || self.settings_open
+            || egui::Popup::is_any_open(ctx);
         let busy = self.sessions[self.current].chat.busy.is_some();
         busy && !elsewhere && ctx.input(|i| i.key_pressed(Key::Escape))
     }
@@ -93,11 +106,21 @@ impl App {
         if self.stops(ui.ctx()) {
             self.session().tell(Cli::interrupt);
         }
+        // Ctrl with plus, minus or 0 changes the text size too.
+        let scale = (ui.ctx().zoom_factor() * 100.0).round() as u32;
+        if scale != self.shared.settings.scale {
+            let settings = self.shared.settings.clone();
+            self.change_settings(Settings { scale, ..settings });
+        }
         glass::backdrop(ui.painter(), ui.max_rect(), PAGE);
         if sidebar {
             self.sidebar(ui, width);
         }
         self.header(ui, sidebar);
+        if self.settings_open {
+            self.settings(ui);
+            return;
+        }
         let session = &mut self.sessions[self.current];
         let mut action = None;
         if session.blank() && self.changes.is_none() {
@@ -116,12 +139,12 @@ impl App {
             ui.scope_builder(UiBuilder::new().max_rect(above), |ui| {
                 match &mut self.changes {
                     Some(changes) => show_changes(ui, changes),
-                    None => session.transcript(ui, &self.shared.ctx),
+                    None => session.transcript(ui, &self.shared),
                 }
             });
             // Over the conversation, which shows through it.
             let shown = ui.scope_builder(UiBuilder::new().max_rect(below), |ui| {
-                column(ui, |ui| {
+                column(ui, self.shared.settings.wide, |ui| {
                     // Clicks between the buttons are not for the messages below.
                     let area = ui.available_rect_before_wrap();
                     ui.interact(area, ui.scope_id().with("cover"), Sense::click_and_drag());
@@ -151,7 +174,11 @@ impl App {
                 let folder = self.session().folder.clone();
                 let looking = self.changes.is_some();
                 let button = Button::ghost("Changes").small().selected(looking);
-                if ui.add_enabled(folder.is_some(), button).clicked() {
+                if self.settings_open {
+                    if ui.add(Button::ghost("Done").small()).clicked() {
+                        self.close_settings();
+                    }
+                } else if ui.add_enabled(folder.is_some(), button).clicked() {
                     self.changes = folder
                         .filter(|_| !looking)
                         .map(|f| Changes::look(&f, &self.shared.ctx));
@@ -172,8 +199,11 @@ impl App {
                     }
                     let session = &self.sessions[self.current];
                     let note = self.shelf.note(session.saved_as());
-                    let title = RichText::new(note.title(session.title())).color(TEXT);
-                    ui.add(Label::new(title).truncate());
+                    let title = match self.settings_open {
+                        true => "Settings",
+                        false => note.title(session.title()),
+                    };
+                    ui.add(Label::new(RichText::new(title).color(TEXT)).truncate());
                 });
             });
         });
@@ -196,22 +226,29 @@ impl App {
             .show_separator_line(false)
             .frame(frame)
             .show(ui, |ui| {
-                let size = vec2(ui.available_width(), 34.0);
-                let (rect, new) = ui.allocate_exact_size(size, Sense::click());
-                new.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "New chat"));
-                if new.hovered() || new.has_focus() {
-                    ui.painter().rect_filled(rect, 8, FIELD);
-                }
-                let middle = rect.left_center();
-                let icon = egui::Rect::from_center_size(middle + vec2(17.0, 0.0), vec2(16.0, 16.0));
-                Icon::Plus.paint(ui.painter(), icon, TEXT);
-                let font = TextStyle::Body.resolve(ui.style());
-                let at = middle + vec2(33.0, 0.0);
-                ui.painter()
-                    .text(at, egui::Align2::LEFT_CENTER, "New chat", font, TEXT);
-                if new.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                if side_button(ui, Icon::Plus, "New chat", TEXT) {
                     self.new_chat();
                 }
+                egui::Panel::bottom("app")
+                    .show_separator_line(false)
+                    .frame(Frame::new())
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        if let Some(Ok(newest)) = &self.newest
+                            && updates::is_newer(newest)
+                        {
+                            let label = format!("Nimblet {newest} is out");
+                            if side_button(ui, Icon::Download, &label, ACCENT_TEXT) {
+                                ui.ctx().open_url(egui::OpenUrl::new_tab(updates::PAGE));
+                            }
+                        }
+                        if side_button(ui, Icon::Settings, "Settings", TEXT) {
+                            match self.settings_open {
+                                true => self.close_settings(),
+                                false => self.settings_open = true,
+                            }
+                        }
+                    });
                 ui.add_space(4.0);
                 let search = Input::search(&mut self.search).small();
                 let field = search.placeholder("Search chats").show(ui);
@@ -222,6 +259,115 @@ impl App {
                 }
                 self.conversations(ui);
             });
+    }
+
+    fn close_settings(&mut self) {
+        self.settings_open = false;
+        self.confirming = false;
+        self.session().focus = true;
+    }
+
+    fn settings(&mut self, ui: &mut Ui) {
+        let menu_open = egui::Popup::is_any_open(ui.ctx());
+        if !menu_open && !self.searching && ui.input(|i| i.key_pressed(Key::Escape)) {
+            self.close_settings();
+        }
+        let mut new = self.shared.settings.clone();
+        ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            column(ui, false, |ui| {
+                if let Some(problem) = &self.settings_problem {
+                    let problem = format!("Changes to the settings are not saved. {problem}");
+                    ui.label(RichText::new(problem).color(RED).size(SMALL));
+                }
+                section(ui, "Look", |ui| {
+                    let about = "Blurs what is behind menus and boxes. Off, the app needs less memory after its next start.";
+                    switch(ui, "Glass", about, &mut new.glass);
+                    let sizes = [80, 90, 100, 110, 125, 150].map(|n| (n, format!("{n}%")));
+                    let about = "Ctrl with + or - changes it too, and Ctrl+0 resets it.";
+                    choice(ui, "Text size", about, &mut new.scale, &sizes);
+                    let about = "Uses more of a wide window for messages.";
+                    switch(ui, "Wide messages", about, &mut new.wide);
+                });
+                section(ui, "Chats", |ui| {
+                    let about = "Off, Enter starts a new line and Ctrl+Enter sends.";
+                    switch(ui, "Send with Enter", about, &mut new.enter_sends);
+                    let modes = MODES.map(|(mode, name, _)| (mode.to_owned(), name.to_owned()));
+                    let about = "How much Claude may do without asking, in chats you start or reopen from now on.";
+                    choice(ui, "Permission mode", about, &mut new.mode, &modes);
+                    let rests = [(5, "5 minutes"), (10, "10 minutes"), (30, "30 minutes"), (60, "1 hour"), (0, "Never")];
+                    let rests = rests.map(|(n, name)| (n, name.to_owned()));
+                    let about = "Stops Claude Code in chats you have not used for this long, which frees about 220 MB each. They carry on with your next message.";
+                    choice(ui, "Rest unused chats after", about, &mut new.rest, &rests);
+                    let about = "When a reply is done or Claude needs an answer while you are in another window.";
+                    switch(ui, "Flash on the taskbar", about, &mut new.flash);
+                });
+                section(ui, "Permissions", |ui| {
+                    let mut on = new.bypass;
+                    let about = "Adds a mode that never asks. You still choose it for each chat, and new chats never start in it.";
+                    switch(ui, "Allow bypassing permissions", about, &mut on);
+                    if !on {
+                        new.bypass = false;
+                    } else if !new.bypass {
+                        self.confirming = true;
+                    }
+                    if self.confirming {
+                        ui.add_space(8.0);
+                        Frame::new().fill(CODE).corner_radius(10).inner_margin(12).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            let warning = "In that mode Claude runs any command and changes or deletes any file without asking. A mistake, or instructions hidden in a file or web page, could cost you data. Use it only where nothing important can be lost.";
+                            ui.add(Label::new(RichText::new(warning).color(TEXT)).wrap());
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                if ui.add(Button::destructive("Allow it")).clicked() {
+                                    new.bypass = true;
+                                    self.confirming = false;
+                                }
+                                if ui.add(Button::new("Cancel")).clicked() {
+                                    self.confirming = false;
+                                }
+                            });
+                        });
+                        ui.add_space(12.0);
+                    }
+                });
+                section(ui, "About", |ui| {
+                    let about = "Asks GitHub for the newest version when the app starts. Nothing is installed by itself.";
+                    switch(ui, "Look for updates", about, &mut new.updates);
+                    let found = match &self.newest {
+                        _ if self.checking.is_some() => "Looking…".to_owned(),
+                        Some(Ok(v)) if updates::is_newer(v) => format!("Version {v} is out."),
+                        Some(Ok(_)) => "This is the newest version.".to_owned(),
+                        Some(Err(e)) => format!("Could not look for updates. {e}"),
+                        None => String::new(),
+                    };
+                    let mut look = false;
+                    let version = format!("Nimblet {}", updates::VERSION);
+                    SettingItem::new(version).description(found).show(ui, |ui| {
+                        if matches!(&self.newest, Some(Ok(v)) if updates::is_newer(v)) {
+                            if ui.add(Button::primary("Download").small()).clicked() {
+                                ui.ctx().open_url(egui::OpenUrl::new_tab(updates::PAGE));
+                            }
+                        } else {
+                            let button = Button::new("Check now").small();
+                            look = ui.add_enabled(self.checking.is_none(), button).clicked();
+                        }
+                    });
+                    if look {
+                        self.check_for_updates();
+                    }
+                    ui.add_space(12.0);
+                    if ui.add(Button::new("Reset settings").small()).clicked() {
+                        new = Settings::default();
+                        self.confirming = false;
+                    }
+                    ui.add_space(12.0);
+                });
+                ui.add_space(30.0);
+            });
+        });
+        if new != self.shared.settings {
+            self.change_settings(new);
+        }
     }
 
     /// Every conversation once: pinned, in a group, open, under its folder, or archived.
@@ -472,7 +618,7 @@ impl App {
 impl Session {
     fn welcome(&mut self, ui: &mut Ui, shared: &Shared) -> Option<Action> {
         ui.add_space((ui.available_height() * 0.5 - 130.0).max(20.0));
-        column(ui, |ui| {
+        column(ui, shared.settings.wide, |ui| {
             ui.vertical_centered(|ui| {
                 ui.label(
                     RichText::new("What's up next?")
@@ -606,7 +752,7 @@ impl Session {
             let field = Textarea::new(&mut self.draft)
                 .style(&input_styles::Plain)
                 .auto_grow(rows, 10)
-                .submit_on_enter(true)
+                .submit_on_enter(shared.settings.enter_sends)
                 .focus_ring(false)
                 .width(width)
                 .placeholder(hint)
@@ -624,7 +770,7 @@ impl Session {
                 state.store(ui.ctx(), id);
             }
             if !self.draft.is_empty() || !self.images.is_empty() {
-                self.wake(&shared.ctx);
+                self.wake(shared);
             }
             let line = field.response.rect;
             let corner = egui::pos2(line.left() + width + 8.0 + button, line.bottom() - 4.0);
@@ -638,8 +784,16 @@ impl Session {
                 }
                 let ready =
                     self.cli.is_some() && !(self.draft.trim().is_empty() && self.images.is_empty());
-                let send = icon_button(ui, Icon::ArrowUp, "Send (Enter)", ACCENT, ready);
-                if send || field.submitted {
+                let (keys, pressed) = if shared.settings.enter_sends {
+                    ("Send (Enter)", field.submitted)
+                } else {
+                    let keys =
+                        |i: &egui::InputState| i.modifiers.command && i.key_pressed(Key::Enter);
+                    let pressed = field.response.has_focus() && ui.input(keys);
+                    ("Send (Ctrl+Enter)", pressed)
+                };
+                let send = icon_button(ui, Icon::ArrowUp, keys, ACCENT, ready);
+                if send || pressed {
                     if self.draft.trim() == "/clear" {
                         // A new conversation, so the old one stays on screen and in the list.
                         self.draft.clear();
@@ -679,7 +833,7 @@ impl Session {
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
-                self.mode_menu(ui);
+                self.mode_menu(ui, shared);
                 self.model_menu(ui, shared, row.x >= 300.0);
                 if wide {
                     self.usage_menu(ui, shared);
@@ -689,26 +843,51 @@ impl Session {
         action
     }
 
-    fn mode_menu(&mut self, ui: &mut Ui) {
-        let now = self.chat.mode();
-        let label = MODES.iter().find(|m| m.0 == now).map_or(now, |m| m.1);
+    fn mode_menu(&mut self, ui: &mut Ui, shared: &Shared) {
+        let now = self.chat.mode().to_owned();
+        let label = MODES.iter().chain([&NEVER_ASK]).find(|m| m.0 == now);
+        let label = label.map_or(now.as_str(), |m| m.1);
+        let button = if now == BYPASS {
+            Button::destructive(label)
+        } else {
+            Button::ghost(label)
+        };
+        // Claude Code has to start again before it can switch to it.
+        let working = self.chat.busy.is_some() || self.chat.background > 0;
+        let blocked = self.loading.is_some() || !self.can_bypass && working;
+        let never_ask = shared.settings.bypass.then_some(NEVER_ASK);
         let mut chosen = None;
-        DropdownButton::new(Button::ghost(label).small())
+        DropdownButton::new(button.small())
             .menu(Menu::new().style(&Clear).min_width(300.0))
             .show(ui, |menu| {
                 frosted(menu, |menu| {
-                    for (mode, name, about) in MODES {
-                        let item =
-                            MenuItem::new(format!("{name}  –  {about}")).checked(mode == now);
+                    for (mode, name, about) in MODES.into_iter().chain(never_ask) {
+                        let blocked = mode == BYPASS && blocked;
+                        let about = if blocked {
+                            "once Claude is done here"
+                        } else {
+                            about
+                        };
+                        let item = MenuItem::new(format!("{name}  –  {about}"))
+                            .checked(mode == now)
+                            .disabled(blocked);
                         if menu.add(item).clicked() {
                             chosen = Some(mode);
                         }
                     }
                 })
             });
-        if let Some(mode) = chosen {
-            self.wake(ui.ctx());
-            self.tell(|c| c.set_mode(mode));
+        match chosen {
+            Some(BYPASS) if !self.can_bypass || self.cli.is_none() => {
+                self.chat.start_in(BYPASS);
+                self.cli = None;
+                self.wake(shared);
+            }
+            Some(mode) => {
+                self.wake(shared);
+                self.tell(|c| c.set_mode(mode));
+            }
+            None => {}
         }
     }
 
@@ -766,15 +945,15 @@ impl Session {
                 }
             }));
         if shown.inner.is_some() && shared.models.is_empty() {
-            self.wake(ui.ctx());
+            self.wake(shared);
         }
         if let Some(model) = model {
-            self.wake(ui.ctx());
+            self.wake(shared);
             self.tell(|c| c.set_model(&model));
             self.model = Some(model);
         }
         if let Some(level) = level {
-            self.wake(ui.ctx());
+            self.wake(shared);
             self.tell(|c| c.set_effort(&level));
             self.effort = Some(level);
         }
@@ -909,26 +1088,50 @@ impl Session {
                 code(ui, "request", &rest, 240.0);
             }
             ui.add_space(8.0);
+            let always = p.always();
             ui.horizontal(|ui| {
-                let allow = ui.add(Button::primary("Allow")).clicked();
-                let deny = ui.add(Button::new("Deny")).clicked();
-                if allow || deny {
-                    answer = Some(Answer::Permission(allow && !deny));
+                if ui.add(Button::primary("Allow")).clicked() {
+                    answer = Some(Answer::Permission(true));
+                }
+                if always.is_some() {
+                    if ui.add(Button::new("Always allow")).clicked() {
+                        answer = Some(Answer::Always);
+                    }
+                } else if p.edits && ui.add(Button::new("Allow all edits")).clicked() {
+                    answer = Some(Answer::Edits);
+                }
+                if ui.add(Button::new("Deny")).clicked() {
+                    answer = Some(Answer::Permission(false));
                 }
             });
+            let note = match always {
+                Some(rules) => format!("Always allow: {rules}"),
+                None if p.edits => {
+                    "Allow all edits: in this chat, until you change its mode".to_owned()
+                }
+                None => return,
+            };
+            ui.add_space(6.0);
+            ui.add(Label::new(RichText::new(note).color(MUTED).size(SMALL)).wrap());
         });
         ui.add_space(8.0);
+        let edits = matches!(answer, Some(Answer::Edits));
         let reply = answer.and_then(|answer| match answer {
             Answer::Permission(allow) => self.chat.answer(allow),
+            Answer::Always => self.chat.always_allow(),
+            Answer::Edits => self.chat.answer(true),
             Answer::Questions(answers) => self.chat.answer_questions(answers),
         });
         if let Some(reply) = reply {
             self.tell(|c| c.send(&reply));
+            if edits {
+                self.tell(|c| c.set_mode("acceptEdits"));
+            }
             self.focus = true;
         }
     }
 
-    fn transcript(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+    fn transcript(&mut self, ui: &mut Ui, shared: &Shared) {
         if self.loading.is_some() {
             ui.centered_and_justified(|ui| ui.label(RichText::new("Loading…").color(MUTED)));
             return;
@@ -948,7 +1151,7 @@ impl Session {
         }
         let area = area.show(ui, |ui| {
             ui.add_space(GAP);
-            column(ui, |ui| {
+            column(ui, shared.settings.wide, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 let width = ui.available_width();
                 if self.rows_width != width {
@@ -1000,14 +1203,15 @@ impl Session {
             ui.ctx().request_repaint();
         }
         if restart {
-            self.restart(ctx);
+            self.restart(shared);
         }
     }
 }
 
-/// Centres `add` in a column no wider than [`COLUMN`].
-fn column<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
-    let side = ((ui.available_width() - COLUMN) / 2.0).max(16.0);
+/// Centres `add` in a column no wider than [`COLUMN`], or [`WIDE`].
+fn column<R>(ui: &mut Ui, wide: bool, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let widest = if wide { WIDE } else { COLUMN };
+    let side = ((ui.available_width() - widest) / 2.0).max(16.0);
     let margin = Margin::symmetric(side as i8, 0);
     if side <= f32::from(i8::MAX) {
         return Frame::new().inner_margin(margin).show(ui, add).inner;
@@ -1018,6 +1222,70 @@ fn column<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     area.max.x -= side;
     let shown = ui.scope_builder(UiBuilder::new().max_rect(area), add);
     shown.inner
+}
+
+/// A row with an icon that does something for the whole app. Returns whether it was clicked.
+fn side_button(ui: &mut Ui, icon: Icon, label: &str, color: Color32) -> bool {
+    let size = vec2(ui.available_width(), 34.0);
+    let (rect, row) = ui.allocate_exact_size(size, Sense::click());
+    row.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    if row.hovered() || row.has_focus() {
+        ui.painter().rect_filled(rect, 8, FIELD);
+    }
+    let middle = rect.left_center();
+    let place = egui::Rect::from_center_size(middle + vec2(17.0, 0.0), vec2(16.0, 16.0));
+    icon.paint(ui.painter(), place, color);
+    let font = TextStyle::Body.resolve(ui.style());
+    let at = middle + vec2(33.0, 0.0);
+    ui.painter()
+        .text(at, egui::Align2::LEFT_CENTER, label, font, color);
+    row.on_hover_cursor(CursorIcon::PointingHand).clicked()
+}
+
+/// A titled part of the settings.
+fn section(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui)) {
+    ui.add_space(18.0);
+    ui.label(RichText::new(title).color(MUTED).size(SMALL));
+    ui.add_space(6.0);
+    let frame = Frame::new().fill(BUBBLE).corner_radius(14);
+    frame.inner_margin(Margin::symmetric(16, 4)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 0.0;
+        add(ui);
+    });
+}
+
+fn switch(ui: &mut Ui, title: &str, about: &str, on: &mut bool) {
+    SettingItem::new(title).description(about).show(ui, |ui| {
+        let shown = ui.add(Toggle::without_label(on));
+        shown.widget_info(|| egui::WidgetInfo::selected(egui::Role::Switch, true, *on, title));
+    });
+}
+
+fn choice<T: Clone + PartialEq>(
+    ui: &mut Ui,
+    title: &str,
+    about: &str,
+    now: &mut T,
+    options: &[(T, String)],
+) {
+    // A size set with the keyboard may not be one of them.
+    let label = options.iter().find(|(value, _)| value == now);
+    let label = label.map_or("Other", |(_, name)| name);
+    SettingItem::new(title).description(about).show(ui, |ui| {
+        DropdownButton::new(Button::new(label).small())
+            .menu(Menu::new().style(&Clear).min_width(140.0))
+            .show(ui, |menu| {
+                frosted(menu, |menu| {
+                    for (value, name) in options {
+                        let item = MenuItem::new(name.as_str()).checked(value == now);
+                        if menu.add(item).clicked() {
+                            *now = value.clone();
+                        }
+                    }
+                })
+            });
+    });
 }
 
 /// The colour and word for what an open conversation is doing.

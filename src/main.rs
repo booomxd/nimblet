@@ -9,14 +9,18 @@ mod image;
 mod organize;
 mod recent;
 mod session;
+mod settings;
+mod store;
 mod style;
 mod tool;
+mod updates;
 mod view;
 
 use changes::Changed;
 use eframe::egui;
 use history::Past;
 use session::{Command, Limit, Model, Session};
+use settings::{BYPASS, Settings};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
 use std::thread;
@@ -30,6 +34,17 @@ struct App {
     past: Vec<Past>,
     listing: Option<Receiver<Vec<Past>>>,
     shelf: organize::Shelf,
+    /// Where the settings are kept. Without a file, as in tests, they are not.
+    settings_file: Option<PathBuf>,
+    /// Why the settings are not saved.
+    settings_problem: Option<String>,
+    /// Whether the settings are on screen, over the conversation.
+    settings_open: bool,
+    /// Set while the user is asked whether to make bypassing permissions possible.
+    confirming: bool,
+    checking: Option<Receiver<Result<String, String>>>,
+    /// The newest version of the app, or why it is not known.
+    newest: Option<Result<String, String>>,
     /// What the list of conversations is searched for.
     search: String,
     /// Whether the search field had the keyboard on the last frame.
@@ -46,6 +61,7 @@ struct App {
 struct Shared {
     ctx: egui::Context,
     recent: Vec<PathBuf>,
+    settings: Settings,
     /// Set while the folder dialog is open.
     picking: Option<Receiver<Option<PathBuf>>>,
     models: Vec<Model>,
@@ -125,6 +141,7 @@ impl App {
             shared: Shared {
                 ctx,
                 recent: Vec::new(),
+                settings: Settings::default(),
                 picking: None,
                 models: Vec::new(),
                 five_hour: None,
@@ -137,6 +154,12 @@ impl App {
             past: Vec::new(),
             listing: None,
             shelf: organize::Shelf::default(),
+            settings_file: None,
+            settings_problem: None,
+            settings_open: false,
+            confirming: false,
+            checking: None,
+            newest: None,
             search: String::new(),
             searching: false,
             naming: None,
@@ -159,6 +182,43 @@ impl App {
         self.current = index;
         self.session().focus = true;
         self.changes = None;
+        self.settings_open = false;
+    }
+
+    fn load_settings(&mut self) {
+        let Some(file) = Settings::file() else { return };
+        match Settings::load(&file) {
+            Ok(settings) => {
+                self.settings_file = Some(file);
+                self.apply(settings);
+            }
+            // A file that cannot be read is left alone.
+            Err(e) => self.settings_problem = Some(format!("{}: {e}", file.display())),
+        }
+    }
+
+    fn change_settings(&mut self, settings: Settings) {
+        self.apply(settings);
+        if let Some(file) = &self.settings_file {
+            let saved = self.shared.settings.save(file);
+            self.settings_problem = saved.err().map(|e| format!("{}: {e}", file.display()));
+        }
+    }
+
+    fn apply(&mut self, settings: Settings) {
+        glass::show(&self.shared.ctx, settings.glass);
+        let zoom = settings.scale as f32 / 100.0;
+        if self.shared.ctx.zoom_factor() != zoom {
+            self.shared.ctx.set_zoom_factor(zoom);
+        }
+        self.shared.settings = settings;
+        if !self.shared.settings.bypass {
+            self.sessions.iter_mut().for_each(Session::leave_bypass);
+        }
+    }
+
+    fn check_for_updates(&mut self) {
+        self.checking = Some(background(&self.shared.ctx, updates::newest));
     }
 
     /// Starts an empty conversation in `folder`, in place of one that is still empty.
@@ -166,18 +226,21 @@ impl App {
         recent::add(&mut self.shared.recent, &folder);
         // Losing the list of recent folders is not worth interrupting anyone for.
         let _ = recent::save(&self.shared.recent);
-        let ctx = self.shared.ctx.clone();
+        self.settings_open = false;
+        let mode = self.shared.settings.mode.clone();
         if self.session().blank() {
             self.changes = None;
-            let session = self.session();
+            let session = &mut self.sessions[self.current];
             if session.cli.is_none() || session.folder.as_ref() != Some(&folder) {
                 session.folder = Some(folder);
-                session.start(&ctx);
+                session.chat.start_in(&mode);
+                session.start(&self.shared);
             }
             session.focus = true;
         } else {
             let mut session = Session::new(self.next_id, Some(folder));
-            session.start(&ctx);
+            session.chat.start_in(&mode);
+            session.start(&self.shared);
             self.show(session);
         }
     }
@@ -197,8 +260,26 @@ impl App {
 
     fn receive(&mut self) {
         let mut ended = false;
+        let mut news = false;
         for (i, session) in self.sessions.iter_mut().enumerate() {
-            ended |= session.receive(&mut self.shared) && i == self.current;
+            let asked = session.chat.pending.len();
+            let bypassed = session.chat.mode() == BYPASS;
+            let done = session.receive(&mut self.shared);
+            // Claude Code can return to it by itself, such as after a plan.
+            if !bypassed && !self.shared.settings.bypass {
+                session.leave_bypass();
+            }
+            ended |= done && i == self.current;
+            news |= done || session.chat.pending.len() > asked;
+        }
+        let ctx = &self.shared.ctx;
+        if news && self.shared.settings.flash && !ctx.input(|i| i.focused) {
+            let kind = egui::UserAttentionType::Informational;
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(kind));
+        }
+        if let Some(newest) = self.checking.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.checking = None;
+            self.newest = Some(newest);
         }
         if let Some(changes) = &mut self.changes {
             changes.receive(&self.shared.ctx);
@@ -227,8 +308,9 @@ impl App {
     /// Stops CLIs nobody has used for a while, and lets go of conversations that are only on disk.
     fn rest(&mut self) {
         let mut next = None;
+        let rest = self.shared.settings.rest();
         for session in &mut self.sessions {
-            match session.idle_in() {
+            match session.idle_in(rest) {
                 Some(left) if left.is_zero() => session.cli = None,
                 Some(left) => next = next.into_iter().chain([left]).min(),
                 None => {}
@@ -271,7 +353,11 @@ fn main() -> eframe::Result {
             style::install(&cc.egui_ctx);
             glass::install(&cc.egui_ctx, cc.gl.as_ref());
             let mut app = App::new(cc.egui_ctx.clone());
-            recent::move_in();
+            store::move_in();
+            app.load_settings();
+            if app.shared.settings.updates {
+                app.check_for_updates();
+            }
             app.shelf = organize::Shelf::load();
             app.shared.recent = recent::load();
             app.list_past();
@@ -623,6 +709,123 @@ mod tests {
         stops
     }
 
+    /// Clicks the switch in the settings called `title`.
+    fn flip(app: &mut App, time: &mut f64, title: &str) {
+        let texts = painted(app, time, vec![]);
+        let row = texts.iter().find(|(text, _)| text == title);
+        let y = row.unwrap_or_else(|| panic!("no {title} in {texts:?}")).1.y;
+        press(app, time, egui::pos2(950.0, y + 10.0));
+    }
+
+    fn scroll(app: &mut App, time: &mut f64, by: f32) {
+        let wheel = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, by),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+            source: egui::MouseWheelSource::Unknown,
+        };
+        let over = egui::Event::PointerMoved(egui::pos2(600.0, 300.0));
+        painted(app, time, vec![over, wheel]);
+        for _ in 0..30 {
+            painted(app, time, vec![]);
+        }
+    }
+
+    #[test]
+    fn settings_change_the_app_and_bypassing_has_to_be_confirmed() {
+        let ctx = egui::Context::default();
+        style::install(&ctx);
+        let mut app = App::new(ctx);
+        app.session().chat.push(Item::User("hello".to_owned()));
+        let mut time = 0.0;
+        let modes = |app: &mut App, time: &mut f64| {
+            let texts = click(app, time, "Ask first");
+            painted(app, time, key(egui::Key::Escape, egui::Modifiers::NONE));
+            texts.iter().any(|t| t.contains("Bypass permissions"))
+        };
+        painted(&mut app, &mut time, vec![]);
+        assert!(!modes(&mut app, &mut time), "not offered unless allowed");
+
+        click(&mut app, &mut time, "Settings");
+        flip(&mut app, &mut time, "Glass");
+        flip(&mut app, &mut time, "Wide messages");
+        flip(&mut app, &mut time, "Send with Enter");
+        click(&mut app, &mut time, "10 minutes");
+        click(&mut app, &mut time, "Never");
+        let now = &app.shared.settings;
+        assert!(!now.glass && now.wide && !now.enter_sends);
+        assert_eq!(now.rest(), None);
+
+        scroll(&mut app, &mut time, -2000.0);
+        flip(&mut app, &mut time, "Allow bypassing permissions");
+        assert!(!app.shared.settings.bypass, "asks first");
+        scroll(&mut app, &mut time, -2000.0);
+        click(&mut app, &mut time, "Cancel");
+        assert!(!app.shared.settings.bypass);
+        flip(&mut app, &mut time, "Allow bypassing permissions");
+        scroll(&mut app, &mut time, -2000.0);
+        click(&mut app, &mut time, "Allow it");
+        assert!(app.shared.settings.bypass);
+        click(&mut app, &mut time, "Done");
+        assert_eq!(app.session().chat.mode(), "default", "only made possible");
+        assert!(modes(&mut app, &mut time));
+
+        // Taking it back also takes it from the chats that use it.
+        app.session().chat.start_in(BYPASS);
+        let settings = Settings::default();
+        app.change_settings(settings);
+        assert_eq!(app.session().chat.mode(), "default");
+
+        // The size changed with the keyboard is kept.
+        app.shared.ctx.set_zoom_factor(1.1);
+        painted(&mut app, &mut time, vec![]);
+        painted(&mut app, &mut time, vec![]);
+        assert_eq!(app.shared.settings.scale, 110);
+    }
+
+    #[test]
+    fn a_prompt_offers_to_always_allow_what_it_names() {
+        let ctx = egui::Context::default();
+        style::install(&ctx);
+        let mut app = App::new(ctx);
+        app.session().chat.user("hello", 0);
+        let ask = |app: &mut App, tool: &str, offers: serde_json::Value| {
+            app.session().chat.apply(&json!({
+                "type": "control_request",
+                "request_id": tool,
+                "request": {"subtype": "can_use_tool", "tool_name": tool,
+                    "input": {"command": "ls"}, "permission_suggestions": offers},
+            }));
+        };
+        let mode = json!({"type": "setMode", "mode": "acceptEdits", "destination": "session"});
+        let rule = json!({"type": "addRules", "behavior": "allow", "destination": "localSettings",
+            "rules": [{"toolName": "Bash", "ruleContent": "ls *"}]});
+        let mut time = 0.0;
+        let cases = [
+            (
+                "Bash",
+                json!([rule, mode]),
+                "Always allow",
+                "Bash(ls *) in this folder",
+            ),
+            ("Write", json!([mode]), "Allow all edits", "in this chat"),
+        ];
+        for (tool, offers, button, words) in cases {
+            ask(&mut app, tool, offers);
+            painted(&mut app, &mut time, vec![]);
+            let texts = painted(&mut app, &mut time, vec![]);
+            assert!(texts.iter().any(|(t, _)| t.contains(words)), "{texts:?}");
+            click(&mut app, &mut time, button);
+            assert!(app.session().chat.pending.is_empty(), "{button}");
+        }
+        ask(&mut app, "Bash", json!([mode]));
+        painted(&mut app, &mut time, vec![]);
+        let texts = painted(&mut app, &mut time, vec![]);
+        let more = |(t, _): &(String, _)| t.contains("lways allow") || t.contains("all edits");
+        assert!(!texts.iter().any(more), "{texts:?}");
+    }
+
     #[test]
     fn chats_are_pinned_named_grouped_archived_and_found() {
         let ctx = egui::Context::default();
@@ -815,17 +1018,39 @@ mod tests {
         }
     }
 
+    /// Sends no message, so nothing is ever run in that mode.
+    #[test]
+    #[ignore]
+    fn a_chat_that_returns_to_bypassing_is_taken_out_of_it() {
+        let dir = std::env::temp_dir().join(format!("nimblet-leave-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = App::new(egui::Context::default());
+        app.shared.settings.bypass = true;
+        app.sessions[0].folder = Some(dir);
+        app.sessions[0].start(&app.shared);
+        app.change_settings(Settings::default());
+        app.session().tell(|c| c.set_mode(BYPASS));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(40);
+        for mode in [BYPASS, "default"] {
+            while app.session().chat.mode() != mode {
+                let late = std::time::Instant::now() > deadline;
+                assert!(!late, "not {mode}: {:?}", app.session().chat.items);
+                thread::sleep(std::time::Duration::from_millis(5));
+                app.receive();
+            }
+        }
+    }
+
     #[test]
     #[ignore]
     fn a_resting_conversation_stops_and_wakes_with_its_memory() {
         let dir = std::env::temp_dir().join(format!("nimblet-rest-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut app = App::new(egui::Context::default());
-        let ctx = app.shared.ctx.clone();
-        let session = app.session();
+        let session = &mut app.sessions[0];
         session.folder = Some(dir.clone());
         session.model = Some("haiku".to_owned());
-        session.start(&ctx);
+        session.start(&app.shared);
         session.draft = "Remember the word pineapple. Reply ok.".to_owned();
         session.send_draft();
         finish(&mut app);
@@ -834,7 +1059,7 @@ mod tests {
         assert!(app.session().cli.is_some(), "still fresh");
 
         let long_ago = std::time::Instant::now()
-            .checked_sub(session::IDLE)
+            .checked_sub(app.shared.settings.rest().unwrap())
             .unwrap();
         app.session().touched = long_ago;
         app.session().chat.background = 1;
@@ -863,10 +1088,10 @@ mod tests {
         let first = Item::User("Remember the word pineapple. Reply ok.".to_owned());
         assert_eq!(app.session().chat.items[0], first);
 
-        let session = app.session();
+        let session = &mut app.sessions[app.current];
         session.model = Some("haiku".to_owned());
         session.draft = "Which word? Reply with only it.".to_owned();
-        session.wake(&ctx);
+        session.wake(&app.shared);
         session.send_draft();
         finish(&mut app);
         let last = format!("{:?}", app.session().chat.items.last()).to_lowercase();

@@ -35,13 +35,13 @@ Get-FileHash .\nimblet-0.1.0-setup.exe
 
 1. Open Nimblet and choose the folder of your project.
 2. Type what you want and press Enter. Shift+Enter starts a new line, and Ctrl+V adds a picture.
-3. Claude asks before it changes files or runs commands. Read what is shown, then choose **Allow** or **Deny**. Esc stops a reply.
+3. Claude asks before it changes files or runs commands. Read what is shown, then choose **Allow** or **Deny**. **Always allow** also adds the rule shown under the buttons, so that Claude Code need not ask again. Esc stops a reply.
 
 ![A new chat with the model menu open](new-chat.png)
 
 Below the message box you can change the folder, see your usage, and pick the model, its effort and the permission mode. Type `/` for commands.
 
-Whatever you allow really happens in that folder. A chat starts in **Ask first**, but rules you have already set in Claude Code still apply.
+Whatever you allow really happens in that folder. A chat starts in **Ask first** unless you choose another mode in the settings, but rules you have already set in Claude Code still apply.
 
 ## 4. Keep chats in order
 
@@ -51,13 +51,30 @@ Point at a chat and use its **⋯** button, or right-click it, to pin, rename, g
 
 Names and groups exist only in Nimblet. The chats themselves stay where Claude Code keeps them, so they also show up in the terminal. Do not carry on with one chat in two places at once.
 
+## Settings
+
+**Settings** is at the bottom of the list of chats. Changes count at once and are kept in `%APPDATA%\nimblet\settings.json`.
+
+"Always allow" rules are not there. Claude Code keeps them, usually in `.claude\settings.local.json` in the project's folder; delete a line there to be asked again.
+
+### Bypass permissions
+
+**Allow bypassing permissions** adds a mode in which Claude never asks: it runs any command and changes or deletes any file. A mistake, or instructions hidden in a file or web page, could cost you data, so use it only where nothing important can be lost, such as a virtual machine.
+
+1. Open **Settings**, turn it on and confirm.
+2. In a chat, open the permission mode menu below the message box and choose **Bypass permissions**. It is shown in red while it is on.
+
+New chats never start in it. Turning the setting off takes every chat out of it.
+
 ## Update
 
-Nimblet does not look for updates. Download the new installer and run it over the old version. Your chats and groups are kept.
+When a newer version is out, Nimblet says so above **Settings**. Download the new installer and run it over the old version. Your chats, groups and settings are kept.
+
+To find out, Nimblet asks GitHub when it starts. Turn off **Look for updates** in the settings if you do not want that.
 
 ## Remove
 
-Uninstall **Nimblet** in Windows' Settings, under Apps. Your list of folders, names and groups stays in `%APPDATA%\nimblet`; delete that folder too if you do not want it. Claude Code and its chats are not touched.
+Uninstall **Nimblet** in Windows' Settings, under Apps. Your settings and your list of folders, names and groups stay in `%APPDATA%\nimblet`; delete that folder too if you do not want it. Claude Code and its chats are not touched.
 
 ## If something is wrong
 
@@ -68,3 +85,4 @@ Uninstall **Nimblet** in Windows' Settings, under Apps. Your list of folders, na
 | The window does not open | Update your graphics driver. Nimblet needs OpenGL, which remote desktops and virtual machines may lack |
 | Replies stop working after a Claude Code update | Look for a newer Nimblet, or [report it](https://github.com/booomxd/nimblet/issues) |
 | "Changes to this list are not saved" | The message names the file. Close Nimblet, then repair or delete it; deleting it loses your names and groups |
+| "Changes to the settings are not saved" | The same, for your settings |
