@@ -28,7 +28,7 @@ Get one of these from the [latest release](https://github.com/booomxd/nimblet/re
 The files are not signed, so Windows may say **Windows protected your PC**. If you trust the download, choose **More info**, then **Run anyway**. To check first that it is the file from the release, compare this with the line in `SHA256SUMS.txt`:
 
 ```powershell
-Get-FileHash .\nimblet-0.1.0-setup.exe
+Get-FileHash .\nimblet-0.2.0-setup.exe
 ```
 
 ## 3. Start a chat
